@@ -1,0 +1,17 @@
+Requirement already satisfied: wavelink in ./.venv/lib/python3.14/site-packages (3.5.2)
+Requirement already satisfied: aiohttp<4,>=3.7.4 in ./.venv/lib/python3.14/site-packages (from wavelink) (3.14.3)
+Requirement already satisfied: discord.py>=2.7.0 in ./.venv/lib/python3.14/site-packages (from wavelink) (2.7.1)
+Requirement already satisfied: yarl>=1.9.2 in ./.venv/lib/python3.14/site-packages (from wavelink) (1.24.5)
+Requirement already satisfied: async_timeout in ./.venv/lib/python3.14/site-packages (from wavelink) (5.0.1)
+Requirement already satisfied: typing_extensions in ./.venv/lib/python3.14/site-packages (from wavelink) (4.16.0)
+Requirement already satisfied: aiohappyeyeballs>=2.5.0 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (2.7.1)
+Requirement already satisfied: aiosignal>=1.4.0 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (1.4.0)
+Requirement already satisfied: attrs>=17.3.0 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (26.1.0)
+Requirement already satisfied: frozenlist>=1.1.1 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (1.8.0)
+Requirement already satisfied: multidict<7.0,>=4.5 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (6.7.1)
+Requirement already satisfied: propcache>=0.2.0 in ./.venv/lib/python3.14/site-packages (from aiohttp<4,>=3.7.4->wavelink) (0.5.2)
+Requirement already satisfied: idna>=2.0 in ./.venv/lib/python3.14/site-packages (from yarl>=1.9.2->wavelink) (3.18)
+Requirement already satisfied: audioop-lts in ./.venv/lib/python3.14/site-packages (from discord.py>=2.7.0->wavelink) (0.2.2)
+
+[notice] A new release of pip is available: 26.1.2 -> 26.2
+[notice] To update, run: pip install --upgrade pip

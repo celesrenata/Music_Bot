@@ -1,13 +1,17 @@
+"""Entry point: loads cogs, configures Lavalink/wavelink, syncs slash commands, runs the bot."""
+
 import logging
 import os
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
+import wavelink
 
 import player
 import session
 import storage
+import blacklist as _blacklist
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -16,25 +20,87 @@ log = logging.getLogger(__name__)
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+# ── Lavalink config ────────────────────────────────────────
+
+LAVALINK_HOST = os.getenv("LAVALINK_HOST", "losingtime.dpaste.org")
+LAVALINK_PORT = int(os.getenv("LAVALINK_PORT", "2124"))
+LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "SleepingOnTrains")
+LAVALINK_URI = f"http://{LAVALINK_HOST}:{LAVALINK_PORT}"
+
+# ── Spotify credentials (optional) ─────────────────────────
+
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")
+
+# ── Guild blacklist (shared with cogs/admin.py) ────────────
+
+blacklist = _blacklist.blacklist
+is_blacklisted = _blacklist.is_blacklisted
+
+
+# ── Lavalink node management ───────────────────────────────
+
+async def connect_lavalink():
+    """Connect to the Lavalink node using wavelink 3.5 Pool."""
+    node = wavelink.Node(
+        uri=LAVALINK_URI,
+        password=LAVALINK_PASSWORD,
+    )
+    await wavelink.Pool.connect(nodes=[node], client=bot)
+    log.info("Connected to Lavalink at %s", LAVALINK_URI)
+
+
+async def disconnect_lavalink():
+    """Disconnect all Lavalink nodes."""
+    if wavelink.Pool.nodes:
+        for node in wavelink.Pool.nodes.values():
+            await node.close()
+    log.info("Disconnected from Lavalink")
+
+
+# ── setup hook ─────────────────────────────────────────────
 
 async def setup_hook():
     storage.load()
     session.load()
+
+    # Connect to Lavalink
+    await connect_lavalink()
+
+    # Load custom cogs
     await bot.load_extension("cogs.music")
     await bot.load_extension("cogs.playlists")
+    await bot.load_extension("cogs.filters")
+    await bot.load_extension("cogs.autoplay")
+    await bot.load_extension("cogs.admin")
+    await bot.load_extension("cogs.lyrics")
+    await bot.load_extension("cogs.info")
+
     await bot.tree.sync()
     print("Slash commands synced.")
 
 
 bot.setup_hook = setup_hook
 
+# ── global blacklist check ─────────────────────────────────
+
+async def blacklist_check(interaction: discord.Interaction) -> bool:
+    if interaction.guild and is_blacklisted(interaction.guild.id, interaction.user.id):
+        await interaction.response.send_message(
+            "You have been revoked from using this bot.", ephemeral=True
+        )
+        return False
+    return True
+
+bot.interaction_check = blacklist_check
+
+
+# ── resume sessions ────────────────────────────────────────
+
 _resumed = False
 
 
 async def _resume_sessions():
-    """After a restart, rejoin and resume any session that was interrupted
-    unintentionally (auto_resume=True) when a human is still in the channel.
-    Parked sessions are left untouched for /continue."""
     for gid_str, saved in session.all().items():
         if not saved.get("auto_resume"):
             continue
@@ -48,13 +114,16 @@ async def _resume_sessions():
             if voice_channel is None or text_channel is None:
                 continue
             if not any(not m.bot for m in voice_channel.members):
-                continue  # nobody to play for; keep it on disk for /continue
+                continue
 
             state = player.get_state(gid)
             state["voice_channel"] = voice_channel
             state["text_channel"] = text_channel
-            if guild.voice_client is None:
-                await voice_channel.connect()
+
+            state["autoplay_enabled"] = saved.get("autoplay_enabled", False)
+            state["autoplay_genres"] = saved.get("autoplay_genres", [])
+            state["source_provider"] = saved.get("source_provider", "youtube")
+            state["repeat_mode"] = saved.get("repeat_mode", "off")
 
             entries = []
             if saved.get("current"):
@@ -75,6 +144,42 @@ async def on_ready():
         _resumed = True
         await _resume_sessions()
 
+
+# ── wavelink event listeners ───────────────────────────────
+
+@bot.event
+async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
+    wv_player = payload.player
+    track = payload.track
+    if wv_player is None:
+        return
+    guild_id = int(wv_player.guild.id)
+    await player.on_track_start(guild_id, wv_player, track)
+
+
+@bot.event
+async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
+    wv_player = payload.player
+    track = payload.track
+    reason = payload.reason
+    if wv_player is None:
+        return
+    guild_id = int(wv_player.guild.id)
+    await player.on_track_end(guild_id, wv_player, track, reason)
+
+
+@bot.event
+async def on_wavelink_track_exception(payload: wavelink.TrackExceptionEventPayload):
+    wv_player = payload.player
+    track = payload.track
+    exception = payload.exception
+    if wv_player is None:
+        return
+    guild_id = int(wv_player.guild.id)
+    await player.on_track_exception(guild_id, wv_player, track, exception)
+
+
+# ── main ───────────────────────────────────────────────────
 
 token = os.getenv("DISCORD_TOKEN")
 if not token:

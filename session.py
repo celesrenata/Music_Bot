@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 
 SESSIONS_FILE = "sessions.json"
 
-# { "<guild_id>": {voice_channel_id, text_channel_id, current, queue, auto_resume, updated_at} }
+# { "<guild_id>": {voice_channel_id, text_channel_id, current, queue, auto_resume, updated_at,
+#                   autoplay_enabled, autoplay_genres, source_provider, repeat_mode, filters} }
 _data: dict[str, dict] = {}
 _lock = asyncio.Lock()
 
@@ -66,6 +67,11 @@ async def save_guild(
     current: dict | None,
     queue: list[dict],
     auto_resume: bool = True,
+    autoplay_enabled: bool = False,
+    autoplay_genres: list[str] | None = None,
+    source_provider: str = "youtube",
+    repeat_mode: str = "off",
+    filters: dict | None = None,
 ) -> None:
     """Snapshot a guild's live playback state to disk."""
     async with _lock:
@@ -76,6 +82,12 @@ async def save_guild(
             "queue": queue,
             "auto_resume": auto_resume,
             "updated_at": datetime.now(timezone.utc).isoformat(),
+            # Extended fields
+            "autoplay_enabled": autoplay_enabled,
+            "autoplay_genres": autoplay_genres or [],
+            "source_provider": source_provider,
+            "repeat_mode": repeat_mode,
+            "filters": filters or {},
         }
         _save()
 

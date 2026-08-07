@@ -3,9 +3,12 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+import wavelink
+from wavelink import Playable, TrackSource
 
 import player
 import storage
+from cogs.music import SearchSelectView
 
 
 def _fmt_duration(seconds) -> str:
@@ -15,9 +18,9 @@ def _fmt_duration(seconds) -> str:
 
 
 def _track_from_info(info: dict) -> dict:
-    """Build a lightweight stored-track dict from a yt-dlp info dict."""
+    """Build a lightweight stored-track dict from a search result."""
     return {
-        "url": info.get("webpage_url") or info.get("original_url") or info.get("url"),
+        "url": info.get("webpage_url") or info.get("url"),
         "title": info.get("title") or "Unknown",
         "duration": int(info.get("duration") or 0),
     }
@@ -132,31 +135,50 @@ class Playlists(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         gid = interaction.guild.id
 
-        if not player._is_url(query):
-            results = await player.fetch_search_results(query)
-            if not results:
-                await interaction.followup.send("No results found for that search.", ephemeral=True)
+        # Use wavelink 3.5 Playable.search
+        try:
+            is_url = query.startswith("http://") or query.startswith("https://")
+            tracks = await Playable.search(query, source=TrackSource.YouTubeMusic)
+            if not tracks:
+                tracks = await Playable.search(query, source=TrackSource.YouTube)
+
+            if not tracks:
+                await interaction.followup.send("No results found.", ephemeral=True)
                 return
 
-            async def on_pick(info: dict, picker: discord.Interaction):
-                key = await storage.add_track(gid, name, _track_from_info(info))
-                await picker.response.edit_message(
-                    content=f"Added **{info.get('title', 'Unknown')}** to **{key}**.", view=None
-                )
+            if not is_url and len(tracks) > 1:
+                results = []
+                for t in tracks[:5]:
+                    results.append({
+                        "webpage_url": str(t.url),
+                        "title": t.name,
+                        "duration": t.duration,
+                        "uploader": t.author,
+                    })
 
-            view = player.SearchSelectView(results, interaction.user.id, on_pick)
-            msg = await interaction.followup.send("Select a song to add:", view=view, ephemeral=True)
-            view.message = msg
-            return
+                async def on_pick(info: dict, picker: discord.Interaction):
+                    key = await storage.add_track(gid, name, _track_from_info(info))
+                    await picker.response.edit_message(
+                        content=f"Added **{info.get('title', 'Unknown')}** to **{key}**.", view=None
+                    )
 
-        info = await player.fetch_info(query)
-        if info is None:
-            await interaction.followup.send("Could not extract audio for that link.", ephemeral=True)
-            return
-        key = await storage.add_track(gid, name, _track_from_info(info))
-        await interaction.followup.send(
-            f"Added **{info.get('title', 'Unknown')}** to **{key}**.", ephemeral=True
-        )
+                view = player.SearchSelectView(results, interaction.user.id, on_pick)
+                msg = await interaction.followup.send("Select a song to add:", view=view, ephemeral=True)
+                view.message = msg
+                return
+
+            track = tracks[0]
+            info = {
+                "url": str(track.url),
+                "title": track.name or "Unknown",
+                "duration": track.duration or 0,
+            }
+            key = await storage.add_track(gid, name, info)
+            await interaction.followup.send(
+                f"Added **{info['title']}** to **{key}**.", ephemeral=True
+            )
+        except Exception as exc:
+            await interaction.followup.send(f"Could not add: {exc}", ephemeral=True)
 
     @group.command(name="addcurrent", description="Add the currently playing track to a playlist")
     @app_commands.describe(name="Playlist to add to")
@@ -189,6 +211,38 @@ class Playlists(commands.Cog):
             f"Removed **{removed.get('title', 'Unknown')}** from **{name}**.", ephemeral=True
         )
 
+    @group.command(name="edit", description="Edit playlist metadata (name, visibility, description)")
+    @app_commands.describe(
+        name="Playlist to edit",
+        new_name="New name for the playlist",
+        visibility="Visibility: public or private",
+        description="New description",
+    )
+    @app_commands.autocomplete(name=_name_autocomplete)
+    @app_commands.choices(visibility=[
+        app_commands.Choice(name="Public", value="public"),
+        app_commands.Choice(name="Private", value="private"),
+    ])
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        name: str,
+        new_name: str | None = None,
+        visibility: str | None = None,
+        description: str | None = None,
+    ):
+        try:
+            result = await storage.edit(
+                interaction.guild.id, name,
+                new_name=new_name,
+                visibility=visibility,
+                description=description,
+            )
+            msg = f"Updated playlist **{result}**."
+        except storage.PlaylistError as exc:
+            msg = str(exc)
+        await interaction.response.send_message(msg, ephemeral=True)
+
     @group.command(name="list", description="List all playlists")
     async def list_cmd(self, interaction: discord.Interaction):
         playlists = storage.list_playlists(interaction.guild.id)
@@ -198,7 +252,12 @@ class Playlists(commands.Cog):
         embed = discord.Embed(title="Playlists", colour=discord.Colour.blurple())
         for name in sorted(playlists, key=str.casefold):
             count = len(playlists[name]["tracks"])
-            embed.add_field(name=name, value=f"{count} track(s)", inline=True)
+            vis = playlists[name].get("visibility", "public")
+            desc = playlists[name].get("description", "")
+            label = f"{count} track(s) — {vis}"
+            if desc:
+                label += f"\n{desc[:60]}"
+            embed.add_field(name=name, value=label, inline=True)
         await interaction.response.send_message(embed=embed)
 
     @group.command(name="show", description="Show the tracks in a playlist")
@@ -264,8 +323,6 @@ class Playlists(commands.Cog):
 
         voice_channel = interaction.user.voice.channel
         state = player.get_state(interaction.guild.id)
-        if not interaction.guild.voice_client:
-            await voice_channel.connect()
         state["voice_channel"] = voice_channel
 
         entries = [_to_queue_entry(t) for t in pl["tracks"]]

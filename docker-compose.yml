@@ -1,0 +1,36 @@
+version: "3.9"
+
+services:
+  lavalink:
+    image: ghcr.io/lavalink-devs/lavalink:latest
+    container_name: music-bot-lavalink
+    restart: unless-stopped
+    volumes:
+      - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
+    networks:
+      - music-bot-net
+    expose:
+      - "2333"
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: music-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LAVALINK_HOST: lavalink
+      LAVALINK_PORT: 2333
+      LAVALINK_PASSWORD: "youshallnotpass"
+    volumes:
+      - .:/app
+    networks:
+      - music-bot-net
+    depends_on:
+      - lavalink
+
+networks:
+  music-bot-net:
+    driver: bridge

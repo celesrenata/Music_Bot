@@ -14,7 +14,7 @@ log = logging.getLogger(__name__)
 
 PLAYLISTS_FILE = "playlists.json"
 
-# { "<guild_id>": { "<playlist name>": {tracks, created_by, created_at} } }
+# { "<guild_id>": { "<playlist name>": {tracks, created_by, created_at, visibility, description} } }
 _data: dict[str, dict] = {}
 _lock = asyncio.Lock()
 
@@ -75,7 +75,13 @@ def get(gid: int, name: str) -> dict | None:
 
 # --- mutations (lock-guarded, persisted) ---
 
-async def create(gid: int, name: str, user_id: int) -> None:
+async def create(
+    gid: int,
+    name: str,
+    user_id: int,
+    visibility: str = "public",
+    description: str = "",
+) -> None:
     name = name.strip()
     if not name:
         raise PlaylistError("Playlist name cannot be empty.")
@@ -86,8 +92,45 @@ async def create(gid: int, name: str, user_id: int) -> None:
             "tracks": [],
             "created_by": str(user_id),
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "visibility": visibility,
+            "description": description,
         }
         _save()
+
+
+async def edit(
+    gid: int,
+    name: str,
+    *,
+    new_name: str | None = None,
+    visibility: str | None = None,
+    description: str | None = None,
+) -> str:
+    """Modify playlist metadata. Returns the resolved (possibly new) playlist name."""
+    async with _lock:
+        key = _find(gid, name)
+        if not key:
+            raise PlaylistError(f"No playlist named **{name}**.")
+
+        entry = _guild(gid)[key]
+        if new_name is not None:
+            new_name = new_name.strip()
+            if not new_name:
+                raise PlaylistError("Playlist name cannot be empty.")
+            if _find(gid, new_name) and _find(gid, new_name) != key:
+                raise PlaylistError(f"A playlist named **{new_name}** already exists.")
+            # Rename
+            _guild(gid)[new_name] = entry
+            del _guild(gid)[key]
+            key = new_name
+
+        if visibility is not None:
+            entry["visibility"] = visibility
+        if description is not None:
+            entry["description"] = description
+
+        _save()
+        return key
 
 
 async def delete(gid: int, name: str) -> None:
@@ -112,6 +155,8 @@ async def add_track(gid: int, name: str, track: dict) -> str:
                 "tracks": [],
                 "created_by": None,
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                "visibility": "public",
+                "description": "",
             }
         _guild(gid)[key]["tracks"].append(track)
         _save()

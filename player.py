@@ -1,6 +1,6 @@
-"""Shared playback engine: queue state, yt-dlp helpers, and the player loop.
+"""Shared playback engine: queue orchestrator bridging wavelink events to persistence & UI.
 
-Both the Music and Playlist cogs build on the functions here.
+Uses wavelink 3.5+ directly (no dismusic dependency).
 """
 
 import asyncio
@@ -9,59 +9,22 @@ import random
 import time
 
 import discord
-import yt_dlp
+import wavelink
+from wavelink import Playable, TrackSource
 
 import session
 
 log = logging.getLogger(__name__)
 
-# How long ensure_voice keeps trying to reconnect after a drop before giving up.
-RECONNECT_DEADLINE = 600  # 10 minutes
-
-FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn",
-}
-
-YDL_OPTIONS = {
-    "format": "bestaudio/best",
-    "noplaylist": True,
-    "quiet": True,
-    "default_search": "ytsearch",
-    "socket_timeout": 15,
-    "retries": 3,
-}
-
 # Per-guild state
 guild_state: dict[int, dict] = {}
 
-
-def get_state(guild_id: int) -> dict:
-    if guild_id not in guild_state:
-        guild_state[guild_id] = {
-            "queue": asyncio.Queue(),
-            "task": None,
-            "voice_channel": None,  # last known VoiceChannel; used to rejoin after drop
-            "current": None,        # info dict of the track currently playing
-            "stop_requested": False,  # set by commands to intentionally stop current playback
-            "alone_task": None,     # pending task to disconnect when bot is alone
-            "text_channel": None,   # last text channel used for commands
-            "persist_enabled": True,  # gate disk persistence while parking/stopping
-        }
-    return guild_state[guild_id]
-
-
-def clear_queue(state: dict) -> None:
-    while not state["queue"].empty():
-        state["queue"].get_nowait()
-        state["queue"].task_done()
-
+# ── helpers ───────────────────────────────────────────────
 
 def _to_entry(info: dict) -> dict:
-    """Lightweight ``{webpage_url, title}`` form used for persistence and lazy
-    resolution (the same shape ``player_loop`` resolves on the fly)."""
+    """Lightweight ``{webpage_url, title}`` form for persistence."""
     return {
-        "webpage_url": info.get("webpage_url") or info.get("original_url") or info.get("url"),
+        "webpage_url": info.get("webpage_url") or info.get("url"),
         "title": info.get("title", "Unknown"),
     }
 
@@ -74,15 +37,40 @@ def _snapshot(state: dict) -> dict:
         "voice_channel_id": voice_channel.id if voice_channel else None,
         "text_channel_id": text_channel.id if text_channel else None,
         "current": _to_entry(current) if current else None,
-        "queue": [_to_entry(item) for item in list(state["queue"]._queue)],
+        "queue": [_to_entry(item) for item in state["queue"]],
     }
 
 
-def persist(guild_id: int) -> None:
-    """Schedule a fire-and-forget write of the guild's live state to disk.
+# ── state access ───────────────────────────────────────────
 
-    No-op while a guild is being parked/stopped so the player loop can't
-    overwrite a freshly-parked session with empty state."""
+def get_state(guild_id: int) -> dict:
+    if guild_id not in guild_state:
+        guild_state[guild_id] = {
+            "queue": [],
+            "voice_channel": None,
+            "text_channel": None,
+            "current": None,
+            "persist_enabled": True,
+            "alone_task": None,
+            "player": None,               # wavelink.Player instance
+            "repeat_mode": "off",
+            "source_provider": "youtube",
+            "autoplay_enabled": False,
+            "autoplay_genres": [],
+            "filters": {},
+            "now_playing_msg": None,
+            "now_playing_task": None,
+        }
+    return guild_state[guild_id]
+
+
+def get_player(guild_id: int) -> wavelink.Player | None:
+    return get_state(guild_id).get("player")
+
+
+# ── persistence ────────────────────────────────────────────
+
+def persist(guild_id: int) -> None:
     state = get_state(guild_id)
     if not state.get("persist_enabled", True):
         return
@@ -92,245 +80,55 @@ def persist(guild_id: int) -> None:
 
 
 async def park(guild_id: int) -> None:
-    """Freeze a guild's live state and persist it parked for a later /continue."""
     state = get_state(guild_id)
     state["persist_enabled"] = False
     await session.save_guild(guild_id, auto_resume=False, **_snapshot(state))
 
 
 async def discard(guild_id: int) -> None:
-    """Stop persisting and forget any saved session for the guild."""
     get_state(guild_id)["persist_enabled"] = False
     await session.clear(guild_id)
 
 
-def _has_human(channel: discord.VoiceChannel | None) -> bool:
-    return channel is not None and any(not m.bot for m in channel.members)
+# ── queue operations ───────────────────────────────────────
+
+def clear_queue(state: dict) -> None:
+    state["queue"].clear()
 
 
-def _is_url(query: str) -> bool:
-    return query.startswith("http://") or query.startswith("https://")
+def shuffle_queue(state: dict) -> None:
+    random.shuffle(state["queue"])
 
 
-async def fetch_info(query: str) -> dict | None:
-    loop = asyncio.get_running_loop()
-
-    def _extract() -> dict:
-        with yt_dlp.YoutubeDL(YDL_OPTIONS) as y:
-            return y.extract_info(query, download=False)
-
-    try:
-        info = await loop.run_in_executor(None, _extract)
-    except yt_dlp.utils.DownloadError:
-        return None
-    if "entries" in info:
-        info = info["entries"][0]
-    return info
-
-
-async def fetch_search_results(query: str, max_results: int = 5) -> list[dict]:
-    loop = asyncio.get_running_loop()
-
-    def _extract() -> dict:
-        with yt_dlp.YoutubeDL(YDL_OPTIONS) as y:
-            return y.extract_info(f"ytsearch{max_results}:{query}", download=False)
-
-    try:
-        result = await loop.run_in_executor(None, _extract)
-    except yt_dlp.utils.DownloadError:
-        return []
-    return [e for e in result.get("entries", []) if e]
-
-
-async def ensure_voice(guild: discord.Guild, state: dict) -> discord.VoiceClient | None:
-    """Return a live VoiceClient, reconnecting after a drop for up to
-    ``RECONNECT_DEADLINE`` seconds.
-
-    Reconnection is only attempted while at least one human is in the target
-    channel — an internet blip during which everyone leaves should not drag the
-    bot back in. Returns ``None`` if the window elapses without a successful,
-    member-present reconnect (the caller then parks the queue for /continue)."""
-    vc = guild.voice_client
-    if vc and vc.is_connected():
-        return vc
-
-    voice_channel = state.get("voice_channel")
-    if voice_channel is None:
-        return None
-
-    deadline = time.monotonic() + RECONNECT_DEADLINE
-    delay = 5
-    while time.monotonic() < deadline:
-        channel = guild.get_channel(voice_channel.id) or voice_channel
-        try:
-            # Tear down any half-dead client left over from the drop, then connect.
-            # While the gateway is down this raises and we retry; it only succeeds
-            # once the internet is genuinely back.
-            if guild.voice_client:
-                await guild.voice_client.disconnect(force=True)
-            vc = await channel.connect(timeout=30.0)
-        except Exception as exc:
-            log.warning("Voice reconnect attempt failed: %s", exc)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)  # 5, 10, 20, 40, 60, 60 … s
-            continue
-
-        state["voice_channel"] = channel
-        # Connected with a fresh gateway session, so the member list is current —
-        # only stay if a human is actually here, otherwise give up (park).
-        if _has_human(channel):
-            log.info("Reconnected to voice in guild %s.", guild.id)
-            return vc
-        await vc.disconnect(force=True)
-        log.info("Reconnected but %s is empty — giving up.", channel.name)
-        return None
-
-    log.warning("Reconnect window (%ss) elapsed for guild %s.", RECONNECT_DEADLINE, guild.id)
+def remove_from_queue(state: dict, index: int) -> dict | None:
+    if 0 <= index < len(state["queue"]):
+        return state["queue"].pop(index)
     return None
 
 
-async def play_track(vc: discord.VoiceClient, info: dict) -> Exception | None:
-    """Stream one track. Returns None on clean finish, the Exception on error."""
-    loop = asyncio.get_running_loop()
-    done = asyncio.Event()
-    result: list[Exception | None] = [None]
-
-    def after(exc: Exception | None) -> None:
-        result[0] = exc
-        # after() runs in the audio thread; schedule set() onto the event loop
-        loop.call_soon_threadsafe(done.set)
-
-    source = discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(info["url"], **FFMPEG_OPTIONS)
-    )
-    vc.play(source, after=after)
-
-    try:
-        await done.wait()
-    except asyncio.CancelledError:
-        if vc.is_connected():
-            vc.stop()
-        raise
-
-    return result[0]
+def move_in_queue(state: dict, from_index: int, to_index: int) -> bool:
+    n = len(state["queue"])
+    if 0 <= from_index < n and 0 <= to_index < n:
+        track = state["queue"].pop(from_index)
+        state["queue"].insert(to_index, track)
+        return True
+    return False
 
 
-async def player_loop(guild: discord.Guild, channel: discord.TextChannel) -> None:
-    state = get_state(guild.id)
-    try:
-        while True:
-            try:
-                info = await asyncio.wait_for(state["queue"].get(), timeout=300)
-            except asyncio.TimeoutError:
-                await discard(guild.id)  # nothing left to resume
-                vc = guild.voice_client
-                if vc:
-                    await vc.disconnect()
-                await channel.send("Left voice channel due to inactivity.")
-                break
+def get_queue_page(state: dict, page: int = 0, page_size: int = 10) -> list[dict]:
+    start = page * page_size
+    end = start + page_size
+    return state["queue"][start:end]
 
-            state["current"] = info
-            persist(guild.id)
-            title = info.get("title", "Unknown")
-            announced = False
-            resumed_notified = False
-            failures = 0
 
-            while True:
-                # 1. Connect first. After an internet drop this blocks (up to
-                #    RECONNECT_DEADLINE) until the link is back and a human is
-                #    present, so every network call below runs while we're online.
-                vc = await ensure_voice(guild, state)
-                if vc is None:
-                    await park(guild.id)
-                    await channel.send(
-                        "Couldn't get back into voice within 10 minutes — saved the queue. "
-                        "Use `/continue` to resume it later."
-                    )
-                    return
+def set_repeat(state: dict, mode: str) -> None:
+    assert mode in ("off", "single", "queue")
+    state["repeat_mode"] = mode
 
-                # 2. Resolve a fresh stream URL if we don't have one: a lazy queue/
-                #    playlist entry, or one we dropped after a playback error/outage.
-                #    (Stream URLs expire, so we always re-fetch after a failure.)
-                if "url" not in info:
-                    ref = info.get("webpage_url") or info.get("original_url") or info.get("title") or title
-                    resolved = await fetch_info(ref) if ref else None
-                    if resolved is None:
-                        failures += 1
-                        if failures >= 3:
-                            await channel.send(f"Couldn't load **{title}**, skipping.")
-                            break
-                        await asyncio.sleep(5)
-                        continue
-                    resolved.setdefault("title", title)
-                    info = resolved
-                    state["current"] = info
 
-                # 3. Play it.
-                if not announced:
-                    await channel.send(f"Now playing: **{title}**")
-                    announced = True
-                elif not resumed_notified:
-                    await channel.send(f"Reconnected — resuming **{title}**.")
-                    resumed_notified = True
-
-                start = time.monotonic()
-                err = await play_track(vc, info)
-                elapsed = time.monotonic() - start
-
-                # Commands like /skip (or a queue replace) intentionally stop the
-                # current source. Treat that as a clean skip rather than a dropped
-                # connection that should be retried.
-                if state.get("stop_requested"):
-                    state["stop_requested"] = False
-                    break
-
-                # A long outage invalidates the gateway session and kills the voice
-                # connection; play_track's `after` can then fire with no error even
-                # though the song was cut short. So a "clean finish" only counts if
-                # we're still connected and the track actually ran its length.
-                disconnected = not (guild.voice_client and guild.voice_client.is_connected())
-                duration = info.get("duration") or 0
-                ended_early = bool(duration) and elapsed < duration - 10
-
-                if err is None and not disconnected and not ended_early:
-                    break  # genuine clean finish — move to the next track
-
-                # Otherwise the track was cut short (a dropped connection, or a real
-                # playback error). Drop the stale URL so the next pass re-fetches and
-                # loop — ensure_voice will wait out any outage before we retry.
-                if err is not None:
-                    log.warning("Playback error for %r: %s", title, err)
-                else:
-                    log.warning(
-                        "Playback of %r ended after %.0fs of %ss — treating as a drop, resuming.",
-                        title, elapsed, duration or "?",
-                    )
-                failures += 1
-                if failures >= 6:
-                    await channel.send(f"Couldn't keep **{title}** playing, skipping.")
-                    break
-                info.pop("url", None)
-                resumed_notified = False
-                await asyncio.sleep(3)
-
-            state["current"] = None
-            persist(guild.id)  # queue advanced; reflect the new head on disk
-
-    except asyncio.CancelledError:
-        vc = guild.voice_client
-        if vc and vc.is_connected():
-            await vc.disconnect()
-    except Exception as exc:
-        log.error("Player loop crashed: %s", exc, exc_info=True)
-        try:
-            text_ch = state.get("text_channel") or channel
-            await text_ch.send("Playback stopped due to an unexpected error. Use /play to resume the queue.")
-        except Exception:
-            pass
-    finally:
-        state["task"] = None
-        state["current"] = None
+async def add_track(state: dict, guild_id: int, entry: dict) -> None:
+    state["queue"].append(entry)
+    persist(guild_id)
 
 
 async def enqueue_and_start(
@@ -341,91 +139,313 @@ async def enqueue_and_start(
     replace: bool = False,
     shuffle: bool = False,
 ) -> int:
-    """Add tracks to the queue and ensure the player loop is running.
-
-    Each entry may be a fully-resolved info dict (with ``url``) or a lightweight
-    ``{"webpage_url", "title"}`` dict that player_loop resolves lazily.
-    Returns the number of tracks enqueued.
-    """
     state = get_state(guild.id)
     state["text_channel"] = text_channel
-    state["persist_enabled"] = True  # resuming/queuing makes the session live again
+    state["persist_enabled"] = True
 
     if replace:
         clear_queue(state)
-        vc = guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
-            state["stop_requested"] = True
-            state["current"] = None
-            vc.stop()
 
     tracks = list(tracks)
     if shuffle:
         random.shuffle(tracks)
 
     for track in tracks:
-        await state["queue"].put(track)
+        state["queue"].append(track)
 
-    if state["task"] is None or state["task"].done():
-        state["task"] = asyncio.ensure_future(player_loop(guild, text_channel))
+    # Trigger playback if a player exists
+    player = get_player(guild.id)
+    if player and player.connected:
+        if not player.playing and not player.paused:
+            await _play_next_from_queue(guild.id)
 
     persist(guild.id)
     return len(tracks)
 
 
-class SearchSelectView(discord.ui.View):
-    """Dropdown of search results. ``on_pick(info, interaction)`` decides what
-    happens to the chosen track (enqueue, save to a playlist, etc.)."""
+# ── event-driven playback ─────────────────────────────────
 
-    def __init__(
-        self,
-        results: list[dict],
-        invoker_id: int,
-        on_pick,
-    ):
-        super().__init__(timeout=60)
-        self.results = results
-        self.invoker_id = invoker_id
-        self.on_pick = on_pick
-        self.message: discord.Message | None = None
+async def _play_next_from_queue(guild_id: int) -> None:
+    state = get_state(guild_id)
+    player = state.get("player")
+    if not player or not player.connected:
+        return
 
-        options = []
-        for i, info in enumerate(results):
-            title = (info.get("title") or "Unknown")[:100]
-            duration = info.get("duration") or 0
-            mins, secs = divmod(int(duration), 60)
-            uploader = (info.get("uploader") or "")[:50]
-            desc = f"{uploader} • {mins}:{secs:02d}" if uploader else f"{mins}:{secs:02d}"
-            options.append(discord.SelectOption(label=title, value=str(i), description=desc[:100]))
+    # Repeat mode
+    if state["repeat_mode"] == "single" and state.get("current"):
+        state["queue"].insert(0, state["current"])
+    elif state["repeat_mode"] == "queue" and state.get("current"):
+        state["queue"].append(state["current"])
 
-        select = discord.ui.Select(placeholder="Choose a song…", options=options)
-        select.callback = self._on_select
-        self.add_item(select)
+    # Pop next
+    if state["queue"]:
+        next_entry = state["queue"].pop(0)
+        state["current"] = next_entry
+        persist(guild_id)
+        await _resolve_and_play(player, guild_id, next_entry)
+    else:
+        await _on_queue_empty(guild_id)
 
-        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
-        cancel.callback = self._on_cancel
-        self.add_item(cancel)
 
-    async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.invoker_id:
-            await interaction.response.send_message("Only the person who searched can cancel.", ephemeral=True)
+async def _resolve_and_play(player: wavelink.Player, guild_id: int, entry: dict) -> None:
+    state = get_state(guild_id)
+    url = entry.get("webpage_url") or entry.get("url")
+    title = entry.get("title", "Unknown")
+
+    try:
+        # Search using Playable.search with the configured source
+        source_map = {
+            "youtube": TrackSource.YouTube,
+            "youtube_music": TrackSource.YouTubeMusic,
+            "soundcloud": TrackSource.SoundCloud,
+            "spotify": TrackSource.Spotify,
+        }
+        source = source_map.get(state.get("source_provider", "youtube"), TrackSource.YouTube)
+
+        # For URLs, try to parse directly; for search, use Playable.search
+        if url and ("http://" in url or "https://" in url):
+            # Direct URL — try to get as a Playable
+            tracks = await Playable.search(url, source=source)
+        else:
+            tracks = await Playable.search(title, source=source)
+
+        if not tracks:
+            # Fallback to YouTube
+            tracks = await Playable.search(title or url, source=TrackSource.YouTube)
+
+        if not tracks:
+            log.warning("No track found for %s in guild %s", title, guild_id)
+            await _play_next_from_queue(guild_id)
             return
-        await interaction.response.edit_message(content="Search cancelled.", view=None)
-        self.stop()
 
-    async def _on_select(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.invoker_id:
-            await interaction.response.send_message("Only the person who searched can pick a song.", ephemeral=True)
+        track = tracks[0] if isinstance(tracks, list) else tracks
+        await player.play(track)
+
+    except Exception as exc:
+        log.error("Failed to resolve/play track %s: %s", title, exc)
+        await _play_next_from_queue(guild_id)
+
+
+async def _on_queue_empty(guild_id: int) -> None:
+    state = get_state(guild_id)
+    if not state.get("autoplay_enabled"):
+        return
+
+    genres = state.get("autoplay_genres", [])
+    current = state.get("current")
+
+    query_parts = []
+    if genres:
+        query_parts.append(" ".join(genres))
+    elif current:
+        query_parts.append(current.get("title", ""))
+    query = query_parts[0] if query_parts else "popular music"
+
+    try:
+        tracks = await Playable.search(query, source=TrackSource.YouTubeMusic)
+        if not tracks:
+            tracks = await Playable.search(query, source=TrackSource.YouTube)
+
+        if tracks:
+            for t in tracks[:3]:
+                entry = {
+                    "webpage_url": str(t.url),
+                    "title": t.name,
+                    "author": t.author,
+                    "duration": t.duration,
+                }
+                state["queue"].append(entry)
+            persist(guild_id)
+            await _play_next_from_queue(guild_id)
+    except Exception as exc:
+        log.warning("Autoplay search failed: %s", exc)
+
+
+# ── wavelink event handlers ────────────────────────────────
+
+async def on_track_start(guild_id: int, player: wavelink.Player, track: wavelink.Playable) -> None:
+    state = get_state(guild_id)
+    state["player"] = player
+
+    info = {
+        "webpage_url": str(track.url) if track.url else None,
+        "title": track.name or "Unknown",
+        "author": track.author or "",
+        "duration": track.duration or 0,
+    }
+    state["current"] = info
+    persist(guild_id)
+
+    # Start progress bar updater
+    state["now_playing_task"] = asyncio.ensure_future(
+        _now_playing_updater(guild_id, player, track)
+    )
+
+    await _send_now_playing(guild_id, player, track)
+
+
+async def on_track_end(guild_id: int, player: wavelink.Player, track: wavelink.Playable, reason: str) -> None:
+    state = get_state(guild_id)
+
+    np_task = state.get("now_playing_task")
+    if np_task and not np_task.done():
+        np_task.cancel()
+    state["now_playing_task"] = None
+
+    await _play_next_from_queue(guild_id)
+
+
+async def on_track_exception(guild_id: int, player: wavelink.Player, track: wavelink.Playable, exc: Exception) -> None:
+    log.warning("Track exception in guild %s for %s: %s", guild_id, track, exc)
+    await on_track_end(guild_id, player, track, "exception")
+
+
+# ── now-playing embed ──────────────────────────────────────
+
+async def _send_now_playing(guild_id: int, player: wavelink.Player, track: wavelink.Playable) -> None:
+    state = get_state(guild_id)
+    channel = state.get("text_channel")
+    if not channel:
+        return
+
+    embed = _build_now_playing_embed(track)
+    view = NowPlayingView(guild_id)
+
+    msg = state.get("now_playing_msg")
+    if msg:
+        try:
+            await msg.edit(embed=embed, view=view)
             return
+        except discord.NotFound:
+            pass
 
-        idx = int(interaction.data["values"][0])
-        info = self.results[idx]
-        await self.on_pick(info, interaction)
-        self.stop()
+    msg = await channel.send(embed=embed, view=view)
+    state["now_playing_msg"] = msg
 
-    async def on_timeout(self) -> None:
-        if self.message:
+
+def _build_now_playing_embed(track: wavelink.Playable) -> discord.Embed:
+    title = track.name or "Unknown"
+    author = track.author or "Unknown Artist"
+    duration = track.duration or 0
+    mins, secs = divmod(duration // 1000, 60) if duration > 1000 else divmod(duration, 60)
+
+    embed = discord.Embed(title="🎵 Now Playing", colour=discord.Colour.blurple())
+    embed.add_field(name="Song", value=title, inline=True)
+    embed.add_field(name="Artist", value=author, inline=True)
+    embed.add_field(name="Duration", value=f"{mins}:{secs:02d}", inline=True)
+    embed.set_footer(text="Use the buttons below to control playback")
+    return embed
+
+
+async def _now_playing_updater(guild_id: int, player: wavelink.Player, track: wavelink.Playable) -> None:
+    state = get_state(guild_id)
+    try:
+        while player.playing or player.paused:
+            await asyncio.sleep(5)
+            if not player.playing and not player.paused:
+                break
+
+            msg = state.get("now_playing_msg")
+            if not msg:
+                continue
+
+            position = player.position
+            duration = track.duration
+            if duration <= 0:
+                continue
+
+            bar = _progress_bar(position, duration)
+            pos_m, pos_s = divmod(position // 1000, 60)
+            dur_m, dur_s = divmod(duration // 1000, 60)
+
+            embed = msg.embeds[0] if msg.embeds else discord.Embed(title="🎵 Now Playing", colour=discord.Colour.blurple())
+            embed.description = f"`{bar}`  {pos_m}:{pos_s:02d} / {dur_m}:{dur_s:02d}"
             try:
-                await self.message.edit(content="Search timed out.", view=None)
+                await msg.edit(embed=embed)
             except discord.HTTPException:
                 pass
+    except asyncio.CancelledError:
+        pass
+
+
+def _progress_bar(position: int, duration: int, width: int = 20) -> str:
+    if duration <= 0:
+        return "?" * width
+    filled = int(position / duration * width)
+    filled = max(0, min(filled, width))
+    return "█" * filled + "░" * (width - filled)
+
+
+# ── now-playing button view ────────────────────────────────
+
+class NowPlayingView(discord.ui.View):
+    """Persistent buttons attached to the now-playing embed."""
+
+    def __init__(self, guild_id: int):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+
+    @discord.ui.button(label="⏮", style=discord.ButtonStyle.secondary, custom_id="np_prev")
+    async def prev_track(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._skip_to_previous(interaction)
+
+    @discord.ui.button(label="⏸", style=discord.ButtonStyle.primary, custom_id="np_toggle")
+    async def pause_resume(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._toggle_pause(interaction)
+
+    @discord.ui.button(label="⏭", style=discord.ButtonStyle.secondary, custom_id="np_next")
+    async def next_track(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._skip_next(interaction)
+
+    @discord.ui.button(label="🔄", style=discord.ButtonStyle.success, custom_id="np_repeat")
+    async def repeat_toggle(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._cycle_repeat(interaction)
+
+    @discord.ui.button(label="🔀", style=discord.ButtonStyle.success, custom_id="np_shuffle")
+    async def shuffle_tracks(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._shuffle(interaction)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Allow any guild member to use buttons
+        return True
+
+    async def _skip_to_previous(self, interaction: discord.Interaction) -> None:
+        state = get_state(self.guild_id)
+        if state.get("current"):
+            state["queue"].insert(0, state["current"])
+        if len(state["queue"]) >= 2:
+            prev = state["queue"].pop(-1)
+            state["queue"].insert(0, prev)
+        player = state.get("player")
+        if player:
+            await player.stop()
+        await interaction.response.defer()
+
+    async def _toggle_pause(self, interaction: discord.Interaction) -> None:
+        player = get_player(self.guild_id)
+        if player:
+            if player.paused:
+                await player.resume()
+            elif player.playing:
+                await player.pause()
+        await interaction.response.defer()
+
+    async def _skip_next(self, interaction: discord.Interaction) -> None:
+        player = get_player(self.guild_id)
+        if player:
+            await player.stop()
+        await interaction.response.defer()
+
+    async def _cycle_repeat(self, interaction: discord.Interaction) -> None:
+        state = get_state(self.guild_id)
+        modes = ["off", "single", "queue"]
+        current = state["repeat_mode"]
+        next_mode = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "off"
+        state["repeat_mode"] = next_mode
+        await interaction.response.send_message(f"Repeat: **{next_mode}**", ephemeral=True)
+
+    async def _shuffle(self, interaction: discord.Interaction) -> None:
+        state = get_state(self.guild_id)
+        shuffle_queue(state)
+        persist(self.guild_id)
+        await interaction.response.send_message("Queue shuffled.", ephemeral=True)
